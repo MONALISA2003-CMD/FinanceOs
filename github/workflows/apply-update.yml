@@ -1,0 +1,96 @@
+name: Apply update from updates/latest.zip
+
+# How this works:
+#   1. Upload a new zip to this repo at the path updates/latest.zip
+#      (GitHub web UI: "Add file" -> "Upload files", replacing the old one).
+#   2. That push triggers this workflow.
+#   3. It deletes everything in the repo except .git, .github (this
+#      workflow itself) and updates/ (so the zip survives long enough to
+#      be processed), then unzips latest.zip into the repo root.
+#   4. It commits and pushes the result. Vercel (connected to this repo)
+#      picks up that push automatically and redeploys both the frontend
+#      and backend projects — no manual Vercel upload, ever again.
+#
+# The commit this workflow makes includes "[skip ci]" in its message,
+# which GitHub natively recognizes to avoid re-triggering this same
+# workflow on its own commit (which would otherwise loop, since that
+# commit also touches updates/latest.zip by deleting it).
+
+on:
+  push:
+    paths:
+      - "updates/latest.zip"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apply-update
+  cancel-in-progress: false
+
+jobs:
+  apply-update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Verify update zip is present
+        run: |
+          if [ ! -f "updates/latest.zip" ]; then
+            echo "::error::updates/latest.zip not found. Upload a zip at that exact path to trigger an update."
+            exit 1
+          fi
+
+      - name: Replace repository contents with the contents of the zip
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          unzip -q "updates/latest.zip" -d "$TMP_DIR"
+
+          # If the zip has exactly one top-level directory (e.g. the zip
+          # was created as "financeos/frontend/...", "financeos/backend/..."),
+          # use that directory's contents as the source. Otherwise, assume
+          # the zip's root already IS the intended repo root.
+          mapfile -t ENTRIES < <(find "$TMP_DIR" -mindepth 1 -maxdepth 1)
+          if [ "${#ENTRIES[@]}" -eq 1 ] && [ -d "${ENTRIES[0]}" ]; then
+            SOURCE_DIR="${ENTRIES[0]}"
+          else
+            SOURCE_DIR="$TMP_DIR"
+          fi
+
+          echo "Extracting from: $SOURCE_DIR"
+          ls -la "$SOURCE_DIR"
+
+          # Delete everything in the repo except .git, .github and updates/.
+          # .github must survive so this workflow still exists for next time;
+          # updates/ must survive because we're mid-way through reading its
+          # contents in this very step.
+          find . -mindepth 1 -maxdepth 1 \
+            ! -name '.git' ! -name '.github' ! -name 'updates' \
+            -exec rm -rf {} +
+
+          # Copy the new contents into the repo root.
+          cp -a "$SOURCE_DIR"/. .
+
+          # Remove the processed zip so the next upload starts from a clean
+          # slate (and so re-uploading a file at this same path reliably
+          # fires a fresh push event next time).
+          rm -f "updates/latest.zip"
+
+          rm -rf "$TMP_DIR"
+
+      - name: Commit and push
+        run: |
+          git config user.name "financeos-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git commit -m "Apply update from updates/latest.zip [skip ci]"
+          git push
